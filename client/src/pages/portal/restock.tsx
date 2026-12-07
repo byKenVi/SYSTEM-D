@@ -87,7 +87,7 @@ export default function PortalRestock({ viewAsContactId }: { viewAsContactId?: n
                       <TableCell>
                         <div className="flex items-center gap-2">
                           <Package className="h-3.5 w-3.5 text-muted-foreground flex-shrink-0" />
-                          <span className="font-medium">{product?.name || "—"}</span>
+                          <span className="font-medium">{product?.name || (req as { productName?: string | null }).productName || "—"}</span>
                         </div>
                       </TableCell>
                       <TableCell className="text-right font-mono">

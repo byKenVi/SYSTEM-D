@@ -13,6 +13,10 @@ import { users as usersTable } from "@shared/models/auth";
 import { eq } from "drizzle-orm";
 import { resolveClientProductContactIds } from "./client-product-scope";
 import { dedupeScopedProducts, dedupeScopedProductsWithStats } from "./portal-product-deduplication";
+import { syncShopifyCatalog } from "./shopify-catalog-sync";
+import { isArchivedCatalogProduct, isPortalVisibleProduct } from "@shared/catalog-visibility";
+import { isShopifyStockAuthority } from "./inventory-authority";
+import { evaluateCheckoutStock, isShopifyStockRejection } from "./shopify-stock-policy";
 import { isShopifyCreditSufficient, normalizeShopifyStoreUrl, shopifyCreditHttpStatus } from "./shopify-credit-policy";
 import multer from "multer";
 import path from "path";
@@ -37,6 +41,7 @@ import {
   SHOPIFY_OFFLINE_SCOPES,
   createPaidShopifyOrder,
   findShopifyOrderBySystemdOrderId,
+  fetchShopifyVariantStates,
   fetchShopifyOrderDetail,
   ShopifyOrderCreateError,
 } from "./shopify-api";
@@ -190,6 +195,19 @@ async function triggerZohoSyncNow(): Promise<void> {
     status: "success",
     message: `Post-connect sync: updated stock for ${updated} product${updated !== 1 ? "s" : ""}`,
   });
+}
+
+/**
+ * L'historique des demandes de réapprovisionnement garde le nom des produits
+ * retirés de la vente (absents de /api/portal/products).
+ */
+async function withRestockProductNames<T extends { productId: number }>(requests: T[]): Promise<Array<T & { productName: string | null }>> {
+  const names = new Map<number, string>();
+  for (const productId of Array.from(new Set(requests.map((request) => request.productId)))) {
+    const product = await storage.getProduct(productId);
+    if (product) names.set(productId, product.name);
+  }
+  return requests.map((request) => ({ ...request, productName: names.get(request.productId) ?? null }));
 }
 
 export async function registerRoutes(
@@ -673,7 +691,7 @@ export async function registerRoutes(
 
       const LOW_STOCK_THRESHOLD = 5;
       const lowStockProducts = allProducts
-        .filter((p) => p.inventoryQuantity < LOW_STOCK_THRESHOLD && p.shopifyProductId)
+        .filter((p) => p.inventoryQuantity < LOW_STOCK_THRESHOLD && p.shopifyProductId && isPortalVisibleProduct(p))
         .map((p) => {
           const contact = contactMap.get(p.contactId);
           return { id: p.id, name: p.name, sku: p.sku, inventoryQuantity: p.inventoryQuantity, contactId: p.contactId, contactName: contact?.name ?? null, companyName: contact?.companyName ?? null };
@@ -754,7 +772,7 @@ export async function registerRoutes(
       const kpis = computeOrderKpis(orders);
       const LOW_STOCK_THRESHOLD = 5;
       const lowStockProducts = allProducts
-        .filter((p) => p.inventoryQuantity < LOW_STOCK_THRESHOLD && p.shopifyProductId)
+        .filter((p) => p.inventoryQuantity < LOW_STOCK_THRESHOLD && p.shopifyProductId && isPortalVisibleProduct(p))
         .map((p) => ({ id: p.id, name: p.name, sku: p.sku, inventoryQuantity: p.inventoryQuantity }))
         .sort((a, b) => a.inventoryQuantity - b.inventoryQuantity).slice(0, 10);
       res.json({ ...kpis, lowStockProducts });
@@ -1435,53 +1453,18 @@ export async function registerRoutes(
         normalized = normalizeProducts(shopifyProducts);
       }
 
-      const existingProducts = await storage.getProductsByContactId(integration.contactId);
-      const existingByVariant = new Map(
-        existingProducts.filter((p) => p.shopifyVariantId).map((p) => [p.shopifyVariantId, p])
-      );
+      const sync = await syncShopifyCatalog(storage, { ...integration, platform }, normalized);
+      const created = sync.created;
+      const updated = sync.updated;
 
-      let created = 0;
-      let updated = 0;
-      for (const p of normalized) {
-        const existing = existingByVariant.get(p.shopifyVariantId);
-        const useZohoInventory = existing?.pushedToZoho && existing.zohoInventoryQuantity != null;
-
-        await storage.upsertProductByShopifyVariant(integration.contactId, p.shopifyVariantId, {
-          contactId: integration.contactId,
-          shopifyProductId: p.shopifyProductId,
-          shopifyVariantId: p.shopifyVariantId,
-          shopifyInventoryItemId: p.shopifyInventoryItemId,
-          shopifyStoreUrl: integration.storeUrl,
-          name: p.name,
-          sku: p.sku,
-          barcode: p.barcode,
-          description: p.description,
-          imageUrl: p.imageUrl,
-          vendor: p.vendor,
-          productType: p.productType,
-          tags: p.tags,
-          weight: p.weight,
-          weightUnit: p.weightUnit,
-          price: p.price,
-          compareAtPrice: p.compareAtPrice,
-          inventoryQuantity: useZohoInventory ? existing.zohoInventoryQuantity! : p.inventoryQuantity,
-          zohoInventoryQuantity: existing?.zohoInventoryQuantity ?? null,
-          shopifyStatus: p.shopifyStatus,
-          shopifyHandle: p.shopifyHandle,
-          pushedToZoho: existing?.pushedToZoho ?? false,
-          zohoItemId: existing?.zohoItemId ?? null,
-          lastSyncedAt: new Date(),
-        });
-
-        if (existingByVariant.has(p.shopifyVariantId)) updated++;
-        else created++;
-      }
-
-      await storage.createActivityLog({ type: "shopify_import", status: "success", message: `Shopify import from ${integration.storeUrl}: ${created} new, ${updated} updated` });
+      await storage.createActivityLog({ type: "shopify_import", status: "success", message: `Shopify import from ${integration.storeUrl}: ${created} new, ${updated} updated (${sync.rematchedBySku} by SKU), ${sync.archived} archived` });
       res.json({
-        message: `${created} new products imported, ${updated} updated from ${integration.storeUrl}`,
+        message: `${created} new products imported, ${updated} updated, ${sync.archived} archived from ${integration.storeUrl}`,
         imported: created,
         updated,
+        rematchedBySku: sync.rematchedBySku,
+        archived: sync.archived,
+        errors: sync.errors,
         total: normalized.length,
       });
     } catch (error: any) {
@@ -1547,40 +1530,18 @@ export async function registerRoutes(
             continue;
           }
 
-          const shopifyProducts = await fetchAllProducts(integration.storeUrl, integration.accessToken);
-          const normalized = normalizeProducts(shopifyProducts);
-
-          let updated = 0;
-          for (const p of normalized) {
-            if (!importedVariantIds.has(p.shopifyVariantId)) continue;
-
-            await storage.upsertProductByShopifyVariant(integration.contactId, p.shopifyVariantId, {
-              contactId: integration.contactId,
-              shopifyProductId: p.shopifyProductId,
-              shopifyVariantId: p.shopifyVariantId,
-              shopifyInventoryItemId: p.shopifyInventoryItemId,
-              shopifyStoreUrl: integration.storeUrl,
-              name: p.name,
-              sku: p.sku,
-              barcode: p.barcode,
-              description: p.description,
-              imageUrl: p.imageUrl,
-              vendor: p.vendor,
-              productType: p.productType,
-              tags: p.tags,
-              weight: p.weight,
-              weightUnit: p.weightUnit,
-              price: p.price,
-              compareAtPrice: p.compareAtPrice,
-              inventoryQuantity: p.inventoryQuantity,
-              shopifyStatus: p.shopifyStatus,
-              shopifyHandle: p.shopifyHandle,
-              pushedToZoho: false,
-              zohoItemId: null,
-              lastSyncedAt: new Date(),
-            });
-            updated++;
+          const platform = (integration as any).platform ?? "shopify";
+          let normalized;
+          if (platform === "woocommerce") {
+            const { fetchWooProducts: fetchWoo } = await import("./woocommerce-api");
+            const cfg = (integration as any).platformConfig as { consumerSecret?: string } | null;
+            normalized = await fetchWoo(integration.storeUrl, integration.accessToken, cfg?.consumerSecret ?? "");
+          } else {
+            normalized = normalizeProducts(await fetchAllProducts(integration.storeUrl, integration.accessToken));
           }
+          // Même rapprochement que la synchro planifiée ; conserve les liens Zoho.
+          const sync = await syncShopifyCatalog(storage, { ...integration, platform }, normalized);
+          const updated = sync.updated;
 
           await storage.updateShopifyIntegration(integration.id, { lastAutoSyncAt: new Date() } as any);
           totalUpdated += updated;
@@ -2405,7 +2366,7 @@ export async function registerRoutes(
     try {
       const contactId = Number(req.params.contactId);
       const productContactIds = await getProductContactIds(contactId);
-      const products = await storage.getProductsByContactIds(productContactIds);
+      const products = (await storage.getProductsByContactIds(productContactIds)).filter(isPortalVisibleProduct);
       res.set("Cache-Control", "no-store");
       res.json(dedupeScopedProducts(products, contactId));
     } catch (error) {
@@ -2428,7 +2389,7 @@ export async function registerRoutes(
     try {
       const contactId = Number(req.params.contactId);
       const requests = await storage.getRestockRequestsByContactId(contactId);
-      res.json(requests);
+      res.json(await withRestockProductNames(requests));
     } catch (error) {
       console.error("Error fetching view-as restock requests:", error);
       res.status(500).json({ message: "Failed to fetch restock requests" });
@@ -2522,7 +2483,8 @@ export async function registerRoutes(
         return res.json([]);
       }
       const productContactIds = await getProductContactIds(role.contactId);
-      const rawProducts = await storage.getProductsByContactIds(productContactIds);
+      // Les produits archivés sur Shopify ne sont plus vendus : jamais proposés au portail.
+      const rawProducts = (await storage.getProductsByContactIds(productContactIds)).filter(isPortalVisibleProduct);
       const deduped = dedupeScopedProductsWithStats(rawProducts, role.contactId);
       const contact = await storage.getContact(role.contactId);
       const contactList = await storage.getContacts();
@@ -2604,7 +2566,7 @@ export async function registerRoutes(
       const contactId = role.contactId;
       const orders = await storage.getShopifyOrders({ contactId });
       const allProducts = await storage.getProducts();
-      const clientProducts = allProducts.filter((p) => p.contactId === contactId);
+      const clientProducts = allProducts.filter((p) => p.contactId === contactId && isPortalVisibleProduct(p));
       const kpis = computeOrderKpis(orders);
       const lowStockProducts = clientProducts
         .filter((p) => p.inventoryQuantity < 5 && p.shopifyProductId)
@@ -2761,7 +2723,7 @@ export async function registerRoutes(
         return res.json([]);
       }
       const requests = await storage.getRestockRequestsByContactIds(await getProductContactIds(role.contactId));
-      res.json(requests);
+      res.json(await withRestockProductNames(requests));
     } catch (error) {
       console.error("Error fetching portal restock requests:", error);
       res.status(500).json({ message: "Failed to fetch restock requests" });
@@ -2785,6 +2747,9 @@ export async function registerRoutes(
       const productContactIds = await getProductContactIds(role.contactId);
       if (!product || !productContactIds.includes(product.contactId)) {
         return res.status(403).json({ message: "Product not found or not yours" });
+      }
+      if (isArchivedCatalogProduct(product)) {
+        return res.status(409).json({ message: "Ce produit n’est plus vendu." });
       }
 
       const request = await storage.createRestockRequest({
@@ -5094,7 +5059,14 @@ export async function registerRoutes(
       if (!product || !allowedContactIds.includes(product.contactId) || !product.shopifyProductId || !product.shopifyVariantId) {
         return res.status(404).json({ message: "Produit Shopify introuvable." });
       }
-      if (quantity > product.inventoryQuantity) return res.status(400).json({ message: "Stock insuffisant." });
+      if (isArchivedCatalogProduct(product)) return res.status(409).json({ message: "Ce produit n’est plus vendu." });
+      if (quantity > product.inventoryQuantity) {
+        return res.status(400).json({
+          message: product.inventoryQuantity <= 0
+            ? "Ce produit est en rupture de stock."
+            : `Stock insuffisant : il reste ${product.inventoryQuantity} unité${product.inventoryQuantity > 1 ? "s" : ""}.`,
+        });
+      }
       const unitPriceCents = Math.round(Number(product.price ?? 0) * 100);
       if (!Number.isSafeInteger(unitPriceCents) || unitPriceCents <= 0) {
         return res.status(400).json({ message: "Ce produit n’a pas de prix achetable." });
@@ -5105,6 +5077,22 @@ export async function registerRoutes(
         return res.status(503).json({ message: "Connexion Shopify requise." });
       }
       if (!await roleCanAccessMapi(role, integration)) return res.status(403).json({ message: "Compte crédit non autorisé." });
+
+      // Stock relu sur Shopify avant tout débit : la politique DENY refuserait la
+      // commande après le débit (compensation). Lecture impossible : Shopify
+      // reste le dernier rempart (inventoryBehaviour DECREMENT_OBEYING_POLICY).
+      try {
+        const live = (await fetchShopifyVariantStates(integration.storeUrl, integration.accessToken, [product.shopifyVariantId]))
+          .get(product.shopifyVariantId);
+        if (live && isShopifyStockAuthority(integration.storeUrl) && live.available !== product.inventoryQuantity) {
+          void storage.updateProduct(product.id, { inventoryQuantity: live.available, lastSyncedAt: new Date() }).catch(() => {});
+        }
+        const stock = evaluateCheckoutStock(live, quantity);
+        if (!stock.ok) return res.status(stock.status).json({ message: stock.message, available: stock.available });
+      } catch (stockError: any) {
+        console.warn(`[product-checkout] lecture du stock Shopify impossible : ${stockError?.message ?? "erreur inconnue"}`);
+      }
+
       const authenticatedEmail = await getAuthenticatedEmail(req);
       if (!authenticatedEmail) return res.status(400).json({ message: "Aucun compte crédit Shopify n’est associé à votre utilisateur." });
       let shopifyCustomer: CheckoutShopifyCustomer | null = await findFreshCachedMapiRepByEmail(authenticatedEmail);
@@ -5296,6 +5284,11 @@ export async function registerRoutes(
             reason,
           }),
         }).catch(() => {});
+        if (!reconciliationRequired && orderDefinitelyRejected && isShopifyStockRejection(error?.message)) {
+          return res.status(409).json({
+            message: "Stock insuffisant sur Shopify au moment de la commande. Le débit a été annulé : votre crédit est inchangé.",
+          });
+        }
         return res.status(503).json({
           message: reconciliationRequired
             ? "Shopify n’a pas permis de conclure la création de la commande. La transaction est bloquée en vérification et aucun nouveau débit ne sera tenté."

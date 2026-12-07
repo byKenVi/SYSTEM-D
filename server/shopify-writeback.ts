@@ -1,5 +1,6 @@
 import { storage } from "./storage";
-import { classifyShopifyFailure, fetchShopifyLocations, setShopifyInventoryLevel } from "./shopify-api";
+import { classifyShopifyFailure, fetchShopifyLocations, fetchShopifyVariantStates, setShopifyInventoryLevel } from "./shopify-api";
+import { filterLiveWritebackTargets, selectWritebackCandidates } from "./shopify-stock-policy";
 import { setWooProductStock } from "./woocommerce-api";
 import { log } from "./index";
 
@@ -51,9 +52,9 @@ export function startShopifyWritebackScheduler() {
       log(`Shopify writeback starting (every ${freq} min)`, "writeback");
 
       const allProducts = await storage.getProducts();
-      const writebackProducts = allProducts.filter(
-        (p) => p.pushedToZoho && p.zohoInventoryQuantity != null && p.shopifyInventoryItemId && p.shopifyStoreUrl
-      );
+      // Jamais : boutique dont Shopify est la référence du stock (Mapei),
+      // produit archivé. Les articles restants sont revérifiés en direct.
+      let writebackProducts = selectWritebackCandidates(allProducts);
 
       if (writebackProducts.length === 0) {
         await storage.upsertAdminSettings({ ...settings, shopifyWritebackLastSyncAt: now } as any);
@@ -86,7 +87,36 @@ export function startShopifyWritebackScheduler() {
 
       let updated = 0;
       let errors = 0;
+      let skippedNotActive = 0;
       const storesWithErrors = new Set<string>();
+
+      // Vérification en direct : l'article de stock doit appartenir à une
+      // variante suivie d'un produit ACTIVE (jamais une variante archivée ou
+      // remplacée). En cas d'échec de lecture, la boutique est sautée.
+      const verified: typeof writebackProducts = [];
+      for (const storeUrl of Array.from(new Set(writebackProducts.map((p) => p.shopifyStoreUrl!)))) {
+        const storeInfo = storeInfoMap.get(storeUrl);
+        const storeProducts = writebackProducts.filter((p) => p.shopifyStoreUrl === storeUrl);
+        if (!storeInfo) continue;
+        if (storeInfo.platform === "woocommerce") {
+          verified.push(...storeProducts);
+          continue;
+        }
+        try {
+          const live = await fetchShopifyVariantStates(storeUrl, storeInfo.accessToken, storeProducts.map((p) => p.shopifyVariantId ?? ""));
+          const { writable, skipped } = filterLiveWritebackTargets(storeProducts, live);
+          verified.push(...writable);
+          skippedNotActive += skipped.length;
+          if (skipped.length > 0) {
+            log(`Writeback: ${skipped.length} article(s) ignoré(s) sur ${storeUrl} (variante absente, archivée ou non suivie)`, "writeback");
+          }
+        } catch (err: any) {
+          errors++;
+          storesWithErrors.add(storeUrl);
+          log(`Writeback: vérification Shopify impossible pour ${storeUrl}: ${err.message}`, "writeback");
+        }
+      }
+      writebackProducts = verified;
       const successfullyWrittenStores = new Map<string, number>();
 
       for (const product of writebackProducts) {
@@ -171,7 +201,7 @@ export function startShopifyWritebackScheduler() {
       await storage.createActivityLog({
         type: "shopify_writeback",
         status: errors > 0 ? "error" : "success",
-        message: `Shopify writeback: pushed Zoho stock to ${updated} product${updated !== 1 ? "s" : ""} on Shopify${errors > 0 ? ` (${errors} error${errors !== 1 ? "s" : ""})` : ""}`,
+        message: `Shopify writeback: pushed Zoho stock to ${updated} product${updated !== 1 ? "s" : ""} on Shopify${skippedNotActive > 0 ? `, ${skippedNotActive} skipped (archived or replaced variant)` : ""}${errors > 0 ? ` (${errors} error${errors !== 1 ? "s" : ""})` : ""}`,
       });
     } catch (err: any) {
       log(`Shopify writeback scheduler error: ${err.message}`, "writeback");

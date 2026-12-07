@@ -1018,3 +1018,55 @@ export async function setShopifyInventoryLevel(
     throw new Error(`Failed to set Shopify inventory: ${res.status} ${text}`);
   }
 }
+
+/** État en direct d'une variante : stock, politique et statut du produit parent. */
+export interface ShopifyVariantLiveState {
+  variantId: string;
+  inventoryItemId: string | null;
+  available: number;
+  inventoryPolicy: string;
+  tracked: boolean;
+  productStatus: string;
+}
+
+/**
+ * Relit des variantes sur Shopify (lecture seule, par lots de 100). Une
+ * variante inconnue est absente de la Map.
+ */
+export async function fetchShopifyVariantStates(
+  storeUrl: string,
+  accessToken: string,
+  variantIds: readonly string[],
+): Promise<Map<string, ShopifyVariantLiveState>> {
+  const states = new Map<string, ShopifyVariantLiveState>();
+  const ids = Array.from(new Set(variantIds.filter(Boolean)));
+  for (let start = 0; start < ids.length; start += 100) {
+    const batch = ids.slice(start, start + 100).map((id) => toShopifyGid("ProductVariant", id));
+    const data = await shopifyAdminGraphQL<{ nodes: Array<any | null> }>(
+      storeUrl,
+      accessToken,
+      `query systemdVariantStates($ids: [ID!]!) {
+        nodes(ids: $ids) {
+          ... on ProductVariant {
+            legacyResourceId inventoryQuantity inventoryPolicy
+            inventoryItem { legacyResourceId tracked }
+            product { status }
+          }
+        }
+      }`,
+      { ids: batch },
+    );
+    for (const node of data.nodes ?? []) {
+      if (!node?.legacyResourceId) continue;
+      states.set(String(node.legacyResourceId), {
+        variantId: String(node.legacyResourceId),
+        inventoryItemId: node.inventoryItem?.legacyResourceId ? String(node.inventoryItem.legacyResourceId) : null,
+        available: Number(node.inventoryQuantity ?? 0),
+        inventoryPolicy: String(node.inventoryPolicy ?? ""),
+        tracked: node.inventoryItem?.tracked === true,
+        productStatus: String(node.product?.status ?? ""),
+      });
+    }
+  }
+  return states;
+}

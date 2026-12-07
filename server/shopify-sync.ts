@@ -1,6 +1,7 @@
 import { storage } from "./storage";
 import { classifyShopifyFailure, fetchAllProducts, normalizeProducts } from "./shopify-api";
 import { fetchWooProducts } from "./woocommerce-api";
+import { syncShopifyCatalog } from "./shopify-catalog-sync";
 import { log } from "./index";
 
 const SYNC_CHECK_INTERVAL_MS = 60_000;
@@ -57,97 +58,12 @@ export function startShopifySyncScheduler() {
             normalized = normalizeProducts(shopifyProducts);
           }
 
-          const existingByVariant = new Map(
-            existingProducts.filter((p) => p.shopifyVariantId).map((p) => [p.shopifyVariantId!, p])
-          );
-
-          let updated = 0;
-          let added = 0;
-          for (const p of normalized) {
-            const isNew = !importedVariantIds.has(p.shopifyVariantId);
-            const existing = existingByVariant.get(p.shopifyVariantId);
-
-            // For new products: simply upsert with Shopify data
-            if (isNew) {
-              await storage.upsertProductByShopifyVariant(integration.contactId, p.shopifyVariantId, {
-                contactId: integration.contactId,
-                shopifyProductId: p.shopifyProductId,
-                shopifyVariantId: p.shopifyVariantId,
-                shopifyInventoryItemId: p.shopifyInventoryItemId,
-                shopifyStoreUrl: integration.storeUrl,
-                name: p.name,
-                sku: p.sku,
-                barcode: p.barcode,
-                description: p.description,
-                imageUrl: p.imageUrl,
-                vendor: p.vendor,
-                productType: p.productType,
-                tags: p.tags,
-                weight: p.weight,
-                weightUnit: p.weightUnit,
-                price: p.price,
-                compareAtPrice: p.compareAtPrice,
-                inventoryQuantity: p.inventoryQuantity,
-                zohoInventoryQuantity: null,
-                shopifyStatus: p.shopifyStatus,
-                shopifyHandle: p.shopifyHandle,
-                pushedToZoho: false,
-                zohoItemId: null,
-                lastSyncedAt: new Date(),
-              });
-              added++;
-              continue;
-            }
-
-            // For existing products: apply Zoho stock priority logic
-            const zohoQty = existing?.zohoInventoryQuantity ?? null;
-            const zohoIsZeroWithPositiveShopify =
-              existing?.pushedToZoho &&
-              zohoQty === 0 &&
-              p.inventoryQuantity > 0;
-            const useZohoInventory =
-              existing?.pushedToZoho &&
-              zohoQty != null &&
-              !zohoIsZeroWithPositiveShopify;
-
-            if (zohoIsZeroWithPositiveShopify) {
-              storage
-                .createActivityLog({
-                  type: "zoho_inventory_sync",
-                  status: "error",
-                  message: `Stock discrepancy for "${existing!.name}" (SKU: ${existing!.sku || "—"}): Zoho reports 0 but Shopify has ${p.inventoryQuantity}. Keeping Shopify value.`,
-                })
-                .catch((e) => console.error("[shopify-sync] Failed to log stock discrepancy:", e));
-            }
-
-            await storage.upsertProductByShopifyVariant(integration.contactId, p.shopifyVariantId, {
-              contactId: integration.contactId,
-              shopifyProductId: p.shopifyProductId,
-              shopifyVariantId: p.shopifyVariantId,
-              shopifyInventoryItemId: p.shopifyInventoryItemId,
-              shopifyStoreUrl: integration.storeUrl,
-              name: p.name,
-              sku: p.sku,
-              barcode: p.barcode,
-              description: p.description,
-              imageUrl: p.imageUrl,
-              vendor: p.vendor,
-              productType: p.productType,
-              tags: p.tags,
-              weight: p.weight,
-              weightUnit: p.weightUnit,
-              price: p.price,
-              compareAtPrice: p.compareAtPrice,
-              inventoryQuantity: useZohoInventory ? existing.zohoInventoryQuantity! : p.inventoryQuantity,
-              zohoInventoryQuantity: existing?.zohoInventoryQuantity ?? null,
-              shopifyStatus: p.shopifyStatus,
-              shopifyHandle: p.shopifyHandle,
-              pushedToZoho: existing?.pushedToZoho ?? false,
-              zohoItemId: existing?.zohoItemId ?? null,
-              lastSyncedAt: new Date(),
-            });
-            updated++;
-          }
+          // Rapprochement par variante puis par SKU : jamais de doublon quand
+          // Shopify remplace les variantes d'un produit (voir shopify-catalog-reconcile).
+          const sync = await syncShopifyCatalog(storage, { ...integration, platform }, normalized);
+          const updated = sync.updated;
+          const added = sync.created;
+          const archived = sync.archived;
 
           // Success — reset error counters
           await storage.updateShopifyIntegration(integration.id, {
@@ -161,9 +77,10 @@ export function startShopifySyncScheduler() {
           const summary = [
             updated > 0 && `${updated} mis à jour`,
             added > 0 && `${added} nouveau${added > 1 ? "x" : ""}`,
+            archived > 0 && `${archived} archivé${archived > 1 ? "s" : ""}`,
           ].filter(Boolean).join(", ");
           log(`Auto-synced (${summary || "aucun changement"}) for integration ${integration.id} (${integration.storeUrl})`, "sync");
-          if (updated > 0 || added > 0) {
+          if (updated > 0 || added > 0 || archived > 0) {
             await storage.createActivityLog({ type: "shopify_auto_sync", status: "success", message: `Auto-sync : ${summary} produit(s) depuis ${integration.storeUrl}` });
           }
         } catch (err: any) {

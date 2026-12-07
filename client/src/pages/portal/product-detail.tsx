@@ -1,5 +1,6 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { queryClient, apiRequest } from "@/lib/queryClient";
+import { queryClient, apiRequest, apiErrorMessage } from "@/lib/queryClient";
+import { isArchivedCatalogProduct } from "@shared/catalog-visibility";
 import { useParams, useLocation, Link } from "wouter";
 import type { Product } from "@shared/schema";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -95,7 +96,9 @@ export default function PortalProductDetail({ viewAsContactId }: { viewAsContact
       if (order?.url) navigate(order.url);
     },
     onError: (error: any) => {
-      toast({ title: "Paiement impossible", description: error?.message || "Le Store Credit n’a pas pu être débité.", variant: "destructive" });
+      // Le stock affiché peut être périmé (refus Shopify « DENY ») : relire le produit.
+      queryClient.invalidateQueries({ queryKey: ["/api/portal/products"] });
+      toast({ title: "Paiement impossible", description: apiErrorMessage(error, "Le Store Credit n’a pas pu être débité."), variant: "destructive" });
     },
   });
 
@@ -180,7 +183,8 @@ export default function PortalProductDetail({ viewAsContactId }: { viewAsContact
   const isLowStock = product.inventoryQuantity <= 5;
   const unitPrice = Number(product.price || 0);
   const insufficientCredit = !!currentRep && Number(currentRep.balance) < unitPrice;
-  const immediatePurchaseBlocked = product.inventoryQuantity < 1 || !product.price || (!isViewAs && (creditLoading || creditUnavailable || !currentRep || insufficientCredit));
+  const withdrawn = isArchivedCatalogProduct(product);
+  const immediatePurchaseBlocked = withdrawn || product.inventoryQuantity < 1 || !product.price || (!isViewAs && (creditLoading || creditUnavailable || !currentRep || insufficientCredit));
   const requestedTotal = unitPrice * Number(purchaseQty || 0);
 
   return (
@@ -345,7 +349,8 @@ export default function PortalProductDetail({ viewAsContactId }: { viewAsContact
               <div className="space-y-1 text-center w-full text-xs font-medium text-muted-foreground">
                 <p><strong>Commander avec crédit :</strong> achetez maintenant avec le crédit Shopify de votre compte.</p>
                 <p><strong>Bon de Travail :</strong> demande spéciale non payée; aucun crédit n’est débité avant validation.</p>
-                {product.inventoryQuantity < 1 && <p className="text-amber-600">Produit en rupture. Vous pouvez soumettre une demande à l’équipe Système D.</p>}
+                {withdrawn && <p className="text-destructive font-bold">Ce produit n’est plus vendu.</p>}
+                {!withdrawn && product.inventoryQuantity < 1 && <p className="text-amber-600">Produit en rupture. Vous pouvez soumettre une demande à l’équipe Système D.</p>}
                 {insufficientCredit && <p className="text-destructive font-bold">Crédit insuffisant pour commander ce produit.</p>}
                 {creditUnavailable && <p className="text-destructive">Store Credit Shopify indisponible. L’achat immédiat est temporairement bloqué.</p>}
               </div>

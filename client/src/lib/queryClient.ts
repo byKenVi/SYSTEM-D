@@ -55,3 +55,16 @@ export const queryClient = new QueryClient({
     },
   },
 });
+
+/** Message lisible d'une erreur levée par apiRequest (« 409: {"message":"…"} » → « … »). */
+export function apiErrorMessage(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const body = raw.replace(/^\d{3}:\s*/, "");
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed.message === "string" && parsed.message.trim()) return parsed.message;
+  } catch {
+    // corps non JSON
+  }
+  return body.trim() || fallback;
+}
