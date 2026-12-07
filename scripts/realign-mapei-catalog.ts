@@ -164,12 +164,18 @@ async function main() {
     : [];
   const liveVariantIds = new Set(active.map((variant) => variant.shopifyVariantId));
   const relatedRows = relatedIds.length ? await storage.getProductsByContactIds(relatedIds) : [];
+  // Copies du catalogue Mapei sur les autres fiches du client : la synchro ne
+  // les met jamais à jour (stock et variantes périmés). La fiche de
+  // l'intégration fait foi ; toute copie d'un SKU qu'elle porte est archivée.
+  const integrationSkus = new Set(
+    [...plan.updates.map((update) => skuKey(update.sku)), ...plan.creates.map((create) => skuKey(create.sku))]
+      .filter((sku): sku is string => !!sku),
+  );
   const relatedStale = relatedRows.filter((row) =>
-    row.shopifyVariantId
-    && !liveVariantIds.has(row.shopifyVariantId)
-    && normalizeShopifyStoreUrl(row.shopifyStoreUrl) === MAPEI_STORE
-    && !isArchivedCatalogProduct(row));
-  console.log(`\nAutres fiches du client (${relatedIds.join(", ") || "aucune"}) : ${relatedRows.length} lignes, ${relatedStale.length} pointent vers une variante qui n'est plus active${relatedStale.length ? (archiveRelated ? " → archivées (--archive-related)" : " → inchangées (ajouter --archive-related pour les archiver)") : ""}`);
+    normalizeShopifyStoreUrl(row.shopifyStoreUrl) === MAPEI_STORE
+    && !isArchivedCatalogProduct(row)
+    && ((!!row.shopifyVariantId && !liveVariantIds.has(row.shopifyVariantId)) || integrationSkus.has(skuKey(row.sku) ?? "")));
+  console.log(`\nAutres fiches du client (${relatedIds.join(", ") || "aucune"}) : ${relatedRows.length} lignes, ${relatedStale.length} copies périmées ou en double de la fiche ${integration.contactId}${relatedStale.length ? (archiveRelated ? " → archivées (--archive-related)" : " → inchangées (ajouter --archive-related pour les archiver)") : ""}`);
 
   // 5. Zoho / writeback.
   const zohoRows = existing.filter((row) => row.pushedToZoho);
